@@ -1,6 +1,6 @@
 'use strict';
 
-const VERSION = '2.5.1';
+const VERSION = '2.5.2';
 const BUBBLE_KEY = 'airsignBubbleState';
 const RESTORE_KEY = 'airsignRestorePending';
 const PAUSED_KEY = 'airsignPausedSites';
@@ -19,14 +19,32 @@ function configureSidePanel() {
     .catch((error) => console.warn('AirSign side panel setup failed:', error));
 }
 
-chrome.runtime.onInstalled.addListener(async () => {
+chrome.runtime.onInstalled.addListener(async ({ reason } = {}) => {
   configureSidePanel();
   try {
-    await chrome.storage.session.remove([BUBBLE_KEY, RESTORE_KEY]);
-    cachedBubble = null;
-    if (chrome.offscreen && chrome.offscreen.hasDocument && await chrome.offscreen.hasDocument()) {
-      await chrome.offscreen.closeDocument();
+    if (reason !== 'install') {
+      // A new version closes the offscreen tracker Chrome kept from the last
+      // one. The bubble itself stays where it is: it is rendered by the page,
+      // the page hands it back on the next frame, and tearing it down here
+      // would take the camera away from a session that is still running.
+      if (await hasOffscreen()) await closeOffscreen();
+      // The tracker that just went away was not paused by the user, and no tab
+      // will hide and show again to wake the next one, so the page is asked to
+      // bring the camera back on the bubble it still has.
+      const live = await getBubble();
+      if (live && !live.paused) {
+        // The page brings the bubble back from the copy it keeps in the store:
+        // the one Chrome injected is gone with the update.
+        if (!live.shown) {
+          await sendToPage(live, { type: 'AIRSIGN_BUBBLE_RESTORE' });
+          await markBubbleShown(live, true);
+        }
+        sendToPage(live, { type: 'AIRSIGN_BUBBLE_REVIVE' });
+      }
+      return;
     }
+    await chrome.storage.session.remove([BUBBLE_KEY, RESTORE_KEY]);
+    cachedBubble = undefined;
   } catch (_) {}
 });
 chrome.runtime.onStartup.addListener(configureSidePanel);
@@ -148,6 +166,11 @@ async function setBubble(value) {
   } catch (_) {}
 }
 
+async function isBubbleShown() {
+  const state = await getBubble();
+  return Boolean(state && state.shown);
+}
+
 async function setRestorePending(value) {
   try {
     if (value) await chrome.storage.session.set({ [RESTORE_KEY]: true });
@@ -244,9 +267,87 @@ async function ensureBubbleScripts(state) {
   }
 }
 
-async function showBubble(state) {
-  await ensureBubbleScripts(state);
+// Remembers that the page is showing the bubble, so a document that comes back
+// through its page bridge can ask for the bubble without asking for a reload.
+async function markBubbleShown(state, shown) {
+  if (!state) return;
+  const current = await getBubble();
+  if (!current || current.tabId !== state.tabId) return;
+  if (Boolean(current.shown) === shown) return;
+  await setBubble({ ...current, shown });
+}
+
+// The page reports its own URL as it navigates. Holding the pause sites to the
+// page means a navigation is never judged against the address the tab had a
+// moment ago.
+async function setPageUrl(tabId, url) {
+  await pausedReady;
+  if (!isWebUrl(url)) return;
+  const state = await getBubble();
+  if (!state || state.kind !== 'web' || state.tabId !== tabId) return;
+  const paused = isPausedUrl(url);
+  if (state.url === url && Boolean(state.paused) === paused) return;
+  // A new address is a new document, and the bubble on the old one went with
+  // it; the new document asks for it again through a bubble hello.
+  const current = await chrome.tabs.get(tabId).catch(() => null);
+  const loading = Boolean(current && current.status === 'loading');
+  await setBubble({ ...state, url, paused, shown: loading ? false : state.shown });
+}
+
+// One bubble, one path: the page is given the scripts it needs, told to show
+// the bubble, and told what state to show, in that order.
+async function showBubble(state, { inject = true, status = 'live', message = '' } = {}) {
+  await markBubbleShown(state, false);
+  if (inject) await ensureBubbleScripts(state);
   await sendToPage(state, { type: 'AIRSIGN_BUBBLE_SHOW' });
+  await markBubbleShown(state, true);
+  if (status) await sendToPage(state, { type: 'AIRSIGN_BUBBLE_STATUS', state: status, message });
+}
+
+async function idleOffscreen() {
+  if (!(await hasOffscreen())) return false;
+  try {
+    const reply = await chrome.runtime.sendMessage({ type: 'AIRSIGN_OFFSCREEN_IDLE' });
+    return Boolean(reply && reply.ok && reply.idle);
+  } catch (_) {
+    return false;
+  }
+}
+
+// A reload can wipe the bubble off the page without the bubble state changing,
+// leaving the tracker "live" while nothing is rendered. The page that comes
+// back announces itself through the page bridge (AIRSIGN_PAGE_READY), or the
+// bubble asks through AIRSIGN_BUBBLE_HELLO, and the bubble is put back on the
+// page once. A page that still shows it is left alone, so the per-frame traffic
+// never re-injects scripts.
+async function recoverBubbleForPage(tabId) {
+  const state = await getBubble();
+  if (!state || state.kind !== 'web' || state.tabId !== tabId || (await isBubbleShown())) return;
+  const paused = state.paused || isPausedUrl(state.url);
+  try {
+    await showBubble(state, paused
+      ? { status: 'paused', message: pausedStatusMessage(state.url) }
+      : { status: 'live' });
+  } catch (_) {}
+}
+
+// Injected page scripts (content.js and bubble.js) are registered with
+// chrome.scripting, which Chrome forgets when the extension is reloaded. A
+// frame that nobody answers means the page lost its bridge, so both scripts go
+// on again and the frame is resent.
+async function reinjectBubbleScripts(state) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: state.tabId },
+      files: ['content.js', 'bubble.js']
+    });
+    // The bubble that just started answers with its own handshake; this flag
+    // only keeps the recovery path from showing it a second time.
+    await markBubbleShown(state, true);
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 async function forwardFrame(payload) {
@@ -254,6 +355,15 @@ async function forwardFrame(payload) {
   const state = await getBubble();
   if (!state) return;
   if (state.paused || (state.kind === 'web' && isPausedUrl(state.url))) return;
+  if (state.kind !== 'web') {
+    sendToPage(state, { type: 'AIRSIGN_FRAME', payload });
+    return;
+  }
+  try {
+    const reply = await chrome.tabs.sendMessage(state.tabId, { type: 'AIRSIGN_FRAME', payload });
+    if (reply && reply.ok) return;
+  } catch (_) {}
+  if (!(await reinjectBubbleScripts(state))) return;
   sendToPage(state, { type: 'AIRSIGN_FRAME', payload });
 }
 
@@ -276,6 +386,12 @@ async function forwardStatus(message) {
   if (!state) return;
   const paused = state.paused || (state.kind === 'web' && isPausedUrl(state.url));
   if (paused && message.state !== 'error') return;
+  // A page that just reloaded is still being given its bubble; the recovery
+  // path asks for it and then reports the state itself.
+  if (state.kind === 'web' && !state.shown) {
+    await recoverBubbleForPage(state.tabId);
+    return;
+  }
   sendToPage(state, {
     type: 'AIRSIGN_BUBBLE_STATUS',
     state: message.state,
@@ -308,10 +424,18 @@ async function enterBubble(message) {
   await setRestorePending(false);
 
   try {
-    await startOffscreen(message.settings || {});
-    await showBubble(state);
-    if (state.paused) {
-      await sendToPage(state, { type: 'AIRSIGN_BUBBLE_STATUS', state: 'paused', message: pausedStatusMessage(state.url) });
+    try {
+      await startOffscreen(message.settings || {});
+      await showBubble(state, state.paused
+        ? { status: 'paused', message: pausedStatusMessage(state.url) }
+        : { status: 'live' });
+    } catch (error) {
+      // The panel only releases the camera once it has handed tracking over, so
+      // the first attempt can lose the device to it. Keep the bubble and let it
+      // retry when the page first becomes visible instead of dropping back.
+      if (!(await idleOffscreen())) throw error;
+      // The page already has the scripts from the attempt above.
+      await showBubble(state, { inject: false, status: 'waiting', message: 'Waiting for the camera to free up.' });
     }
   } catch (error) {
     await stopOffscreen();
@@ -406,8 +530,50 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === 'AIRSIGN_BUBBLE_PAGELOADING') {
+    // The controlled page is unloading, so whatever it was showing is gone.
+    // The flags drop now, but the tracker keeps the camera until the new
+    // document shows or a tab switch pauses it; stopping it here would cost a
+    // whole camera teardown on every reload.
+    if (sender.tab && sender.tab.id) {
+      (async () => {
+        const state = await getBubble();
+        if (!state || state.tabId !== sender.tab.id) return;
+        await markBubbleShown(state, false);
+      })();
+    }
+    sendResponse({ ok: true });
+    return;
+  }
+
+  if (message.type === 'AIRSIGN_PAGE_URL') {
+    if (sender.tab && sender.tab.id && typeof message.href === 'string') {
+      setPageUrl(sender.tab.id, message.href).catch(() => {});
+    }
+    sendResponse({ ok: true });
+    return;
+  }
+
+  if (message.type === 'AIRSIGN_PAGE_READY') {
+    // A freshly loaded document says hello through its page bridge. Nothing of
+    // its own is on the page yet, so the bubble is put back before it is
+    // missed; recoverBubbleForPage leaves a page that still shows it alone.
+    if (sender.tab && sender.tab.id) {
+      recoverBubbleForPage(sender.tab.id).catch(() => {});
+    }
+    sendResponse({ ok: true });
+    return;
+  }
+
   if (message.type === 'AIRSIGN_BUBBLE_HELLO') {
     (async () => {
+      await pausedReady;
+      // bubble.js asks before it renders. If the bubble is not on this page it
+      // has just been injected or restored, so it is asked for once more; if it
+      // is already shown the reply is answered straight away.
+      const tabId = sender.tab && sender.tab.id;
+      const fromScript = Boolean(tabId) && !['chrome-error:', 'data:', 'blob:', 'about:'].some((scheme) => String(sender.url || '').startsWith(scheme));
+      if (fromScript) await recoverBubbleForPage(tabId);
       const state = await getBubble();
       if (!state) {
         sendResponse({ show: false, version: VERSION });
@@ -421,6 +587,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({
         show,
         version: VERSION,
+        // Tracking is on for this page even though no bubble is on it, which is
+        // the one case where the page has to bring the bubble back itself.
+        tracking: !show && !paused,
         paused,
         message: paused ? pausedStatusMessage(state.url) : ''
       });
@@ -461,13 +630,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           bubblePauseTimer = 0;
           await ensureOffscreen();
           let reply = null;
-          for (let attempt = 0; attempt < 3; attempt += 1) {
+          // The camera can still be in the side panel's hands when the page
+          // comes back, and the panel takes about a second to let go. A resume
+          // that finds the device busy is retried for a few seconds, and never
+          // past the tab hiding again.
+          const waits = [250, 750, 1500, 3000];
+          for (const wait of waits) {
             reply = await chrome.runtime.sendMessage({ type: 'AIRSIGN_OFFSCREEN_RESUME' });
             if (!reply || !reply.ok || !reply.paused) break;
-            // A pause can land while the camera is reopening; retry unless the
-            // tab hid again in the meantime.
             if (revision !== bubbleVisibility) break;
-            await new Promise((resolve) => setTimeout(resolve, 250));
+            await new Promise((resolve) => setTimeout(resolve, wait));
           }
           setBadge(reply && reply.ok && !reply.paused ? 'ON' : 'II');
           if (reply && !reply.ok) {
@@ -518,26 +690,31 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (!state || state.tabId !== tabId) return;
   await pausedReady;
 
-  if (changeInfo.url && !changeInfo.status) {
-    state.url = changeInfo.url;
-    await setBubble(state);
+  // The page reports its own address as it navigates, including for single page
+  // apps, and the document that actually finishes loading reports it again with
+  // the title that page shows. Nothing here asks for the bubble: the document
+  // does that itself through its hello.
+  const url = changeInfo.url || (changeInfo.status === 'complete' ? tab.url : null);
+  if (url) {
+    await setPageUrl(tabId, url);
     await syncBubblePause();
+  }
+  if (changeInfo.status !== 'complete') return;
+
+  if (state.kind === 'sandbox' ? !isSandboxUrl(tab.url || url) : !isWebUrl(tab.url || url)) {
+    await stopBubble({ hide: false });
     return;
   }
-
-  if (changeInfo.status === 'complete') {
-    const url = tab.url || state.url;
-    if (state.kind === 'sandbox' ? !isSandboxUrl(url) : !isWebUrl(url)) {
-      await stopBubble({ hide: false });
-      return;
-    }
-    state.url = url;
-    state.title = tab.title || state.title;
-    state.paused = state.kind === 'web' && isPausedUrl(url);
+  if (changeInfo.title) {
+    state.title = changeInfo.title;
     await setBubble(state);
-    await sendToPage(state, { type: 'AIRSIGN_BUBBLE_SHOW' });
-    await sendToPage(state, state.paused
-      ? { type: 'AIRSIGN_BUBBLE_STATUS', state: 'paused', message: pausedStatusMessage(url) }
-      : { type: 'AIRSIGN_BUBBLE_STATUS', state: 'live' });
+  }
+  // A document that has finished loading is the moment a registered content
+  // script would arrive, and the one moment every page is guaranteed to reach.
+  // Whatever the page held is gone with the old document, so a page that has
+  // not asked for its bubble by now is given one here.
+  if (state.kind === 'web') {
+    await markBubbleShown(state, false);
+    await recoverBubbleForPage(tabId);
   }
 });

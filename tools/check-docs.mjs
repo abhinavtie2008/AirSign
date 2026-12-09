@@ -42,7 +42,7 @@ const runtimeFiles = [
   'manifest.json', 'background.js', 'bubble.js', 'content.js',
   'offscreen.html', 'offscreen.js', 'permission.html', 'permission.js',
   'sandbox.html', 'sandbox.js', 'sidepanel.css', 'sidepanel.html', 'sidepanel.js',
-  'lib/gestures.mjs', 'lib/one-euro.mjs',
+  'lib/gestures.mjs', 'lib/one-euro.mjs', 'lib/camera.mjs',
   'vendor/vision_bundle.mjs', 'vendor/hand_landmarker.task',
   'vendor/wasm/vision_wasm_internal.js', 'vendor/wasm/vision_wasm_internal.wasm',
   'vendor/wasm/vision_wasm_nosimd_internal.js', 'vendor/wasm/vision_wasm_nosimd_internal.wasm',

@@ -217,8 +217,27 @@ try {
   }, { timeout: 15000, label: 'panel idle state' });
   check('the side panel opens', idle.bubbleHidden === true && idle.camera === 'CAMERA OFF', `${idle.label}, ${idle.camera}`);
 
-  await panel.eval(`document.getElementById('dwell').click()`);
-  await panel.eval(`(() => { const input = document.getElementById('dwellMs'); input.value = '1200'; input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  // The panel only finishes loading its settings after it opens, so a click
+  // sent too early is written back over by the stored defaults.
+  await waitFor(
+    () => panel.eval(`document.readyState === 'complete' && Boolean(chrome.storage)`),
+    { timeout: 10000, label: 'panel scripts to load' }
+  );
+  // The switch is a checkbox that saves on 'change', so it is set the way a
+  // person sets it rather than toggled blindly.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await panel.eval(`document.getElementById('dwell').checked = true`);
+    await panel.eval(`(() => {
+      const toggle = document.getElementById('dwell');
+      toggle.dispatchEvent(new Event('change', { bubbles: true }));
+      const input = document.getElementById('dwellMs');
+      input.value = '1200';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    const saved = await panel.eval(`chrome.storage.local.get('airsignSettings').then((value) => value.airsignSettings || null)`).catch(() => null);
+    if (saved && saved.dwell === true && saved.dwellMs === 1200) break;
+    await sleep(400);
+  }
   const dwellSetting = await waitFor(async () => {
     const stored = await panel.eval(`chrome.storage.local.get('airsignSettings').then((value) => value.airsignSettings || null)`);
     return stored && stored.dwell === true && stored.dwellMs === 1200 ? stored : null;
@@ -407,10 +426,17 @@ try {
   check('hiding the target tab pauses tracking', pausedBubble.status === 'Paused while this tab is hidden.', pausedBubble.status);
 
   await activateTab(browser, sandboxTab.targetId);
+  // The reply is the tracker's own state, which is what the failure message
+  // needs when a resume does not happen.
   const resumed = await waitFor(async () => {
     const reply = await offscreenPing(sandbox);
     return reply && reply.running && !reply.paused ? reply : null;
-  }, { timeout: 10000, label: 'tracker resume when visible' });
+  }, { timeout: 10000, label: 'tracker resume when visible' }).catch(async (error) => {
+    const reply = await offscreenPing(sandbox).catch(() => null);
+    const shown = await bubbleState(sandbox).catch(() => null);
+    const visible = await sandbox.eval('document.visibilityState').catch(() => null);
+    throw new Error(`${error.message}: ${JSON.stringify(reply)} bubble=${JSON.stringify(shown && shown.status)} visible=${visible}`);
+  });
   check('returning to the tab resumes tracking', resumed.running === true && resumed.paused === false, JSON.stringify(resumed));
   await browser.send('Target.closeTarget', { targetId: otherTab.targetId });
   otherTab.cdp.close();
@@ -459,13 +485,29 @@ try {
     return state.target === 'AirSign E2E A' ? state : null;
   }, { timeout: 10000, label: 'panel to follow the HTTP page' });
 
-  const isolate = () => [...pageContexts.values()]
-    .filter((context) => String(context.origin).startsWith(`chrome-extension://${extensionId}`) && context.auxData && context.auxData.isDefault !== true)
-    .pop();
+  // A page that finishes loading can have several AirSign worlds at once, and
+  // the newest one is not always the live one. Chrome reports a registered
+  // content script as an isolated world, and chrome.scripting injections are
+  // isolated too, so the one that answers is used.
+  const isolateWorlds = () => [...pageContexts.values()].filter((context) =>
+    String(context.origin).startsWith(`chrome-extension://${extensionId}`) &&
+    context.auxData && context.auxData.isDefault !== true
+  );
   const evalPage = async (expression) => {
-    const context = isolate();
-    if (!context) throw new Error('content script context unavailable');
-    return pageCdp.eval(expression, { contextId: context.id });
+    const worlds = isolateWorlds();
+    if (!worlds.length) {
+      const known = [...pageContexts.values()].map((entry) => `${entry.origin}|default=${entry.auxData && entry.auxData.isDefault}|type=${entry.auxData && entry.auxData.type}|${entry.name}`).join(', ');
+      throw new Error(`content script context unavailable (contexts: ${known || 'none'})`);
+    }
+    let lastError = null;
+    for (const context of worlds.reverse()) {
+      try {
+        return await pageCdp.eval(expression, { contextId: context.id });
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError;
   };
   const pageState = () => evalPage(`(() => {
     const bubble = window.__airsignBubble;
@@ -483,14 +525,34 @@ try {
       } : null
     };
   })()`);
-  const waitForPageBubble = (predicate, label, timeout = 25000) => waitFor(async () => {
-    const state = await pageState().catch(() => null);
-    return state && state.bubble && predicate(state) ? state : null;
-  }, { timeout, label });
-  const waitForCursor = (visible) => waitFor(async () => {
-    const state = await pageState().catch(() => null);
-    return state && state.bridge && state.cursor === visible ? state : null;
-  }, { timeout: 8000, label: `cursor ${visible ? 'shown' : 'hidden'} on the E2E page` });
+  // The first reads after a navigation fail while the new document is still
+  // coming up, so the last state seen is kept for the failure message.
+  const watchPage = (predicate, label, timeout = 25000) => {
+    let last = null;
+    let lastError = null;
+    return waitFor(async () => {
+      const state = await pageState().catch((error) => {
+        lastError = error.message || String(error);
+        return null;
+      });
+      if (state) last = state;
+      return state && predicate(state) ? state : null;
+    }, { timeout, label }).catch((error) => {
+      const detail = { href: last && last.href, importError: last && last.importError, bubble: last && last.bubble, readError: lastError };
+      throw new Error(`${error.message}: ${JSON.stringify(detail)}`);
+    });
+  };
+  // Bubble predicates read the bubble, and one that runs before the bubble is
+  // up must not fail the page for it.
+  const waitForPageBubble = (predicate, label) => watchPage(
+    (state) => Boolean(state.bubble) && predicate(state),
+    label
+  );
+  const waitForCursor = (visible) => watchPage(
+    (state) => state.bridge && state.cursor === visible,
+    `cursor ${visible ? 'shown' : 'hidden'} on the E2E page`,
+    8000
+  );
 
   await restoredPanel.eval(`document.getElementById('startBtn').click()`);
   const pageRunning = await waitForPanelRunning(restoredPanel, 90000);
@@ -530,9 +592,10 @@ try {
 
   await sandbox.eval(`chrome.tabs.update(${pageTab.id}, { url: ${JSON.stringify(`${originA}/`)} }).then(() => true)`);
   await waitFor(() => pageCdp.eval('location.href').then((href) => href.startsWith(originA) ? href : null), { timeout: 15000, label: 'navigation back to the paused origin' });
-  const pausedAgain = await waitForPageBubble(
-    (state) => state.bubble.visible && state.bubble.status.startsWith('Paused on 127.0.0.1:'),
-    'per-site pause after navigating back'
+  const pausedAgain = await watchPage(
+    (state) => Boolean(state.bubble && state.bubble.visible && state.bubble.status.startsWith('Paused on 127.0.0.1:')),
+    'per-site pause after navigating back',
+    25000
   );
   check('navigating back to the paused origin pauses again', pausedAgain.bubble.status.includes(`:${serverA.address().port}.`), pausedAgain.bubble.status);
 
@@ -543,6 +606,33 @@ try {
   );
   await waitForCursor(true);
   check('clearing the pause resumes the bubble', resumedPage.bubble.status === '', 'live again');
+
+  // Chrome restarts the background worker and drops scripts injected through
+  // chrome.scripting whenever the extension is updated. Everything below then
+  // has to come back on its own: the bubble asks from the page it keeps, the
+  // live status starts a tracker, and frames flow again.
+  const workerBeforeUpdate = worker;
+  await worker.eval('chrome.runtime.reload().catch(() => true)').catch(() => {});
+  const backOnPage = await waitForPageBubble(
+    (state) => state.bubble.status === '' && state.bubble.pose !== 'none',
+    'bubble back after an extension update',
+    30000
+  ).catch(async (error) => {
+    const status = await pageState().catch(() => null);
+    const message = `${error.message}: ${JSON.stringify(status && status.bubble)}`;
+    // A failed update check must not pass for a failed navigation, so the
+    // address is reported before tracking is used again.
+    await sandbox.eval(`chrome.tabs.update(${pageTab.id}, { url: ${JSON.stringify(`${originB}/`)} }).then(() => true)`).catch(() => {});
+    throw new Error(message);
+  });
+  check('the bubble comes back after the extension is updated', backOnPage.bubble.visible, backOnPage.bubble.status || 'live');
+  try { workerBeforeUpdate.close(); } catch (_) {}
+  const workerAfterUpdate = await waitForTarget(
+    port,
+    (target) => target.type === 'service_worker' && target.url.includes(extensionId),
+    'service worker after update'
+  );
+  worker = await attachTarget(workerAfterUpdate, 'service worker after update');
 
   const pageButtons = (await pageState()).bubble.buttons;
   await clickAt(pageCdp, pageButtons.panel.x, pageButtons.panel.y);

@@ -8,6 +8,7 @@ import {
   normalizePinchCalibration,
   POSE_LABELS
 } from './lib/gestures.mjs';
+import * as camera from './lib/camera.mjs';
 
 const VERSION = GESTURE_VERSION;
 const SETTINGS_KEY = 'airsignSettings';
@@ -848,72 +849,46 @@ async function cameraPermissionState() {
   }
 }
 
-async function acquireCameraStream() {
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
-      audio: false
-    });
-  } catch (error) {
-    if (error && error.name === 'NotAllowedError') {
-      const permissionError = new AirSignError('Your browser did not grant camera access from the side panel.');
-      permissionError.code = 'CAMERA_PROMPT';
-      throw permissionError;
-    }
-    if (error && error.name === 'NotFoundError') {
-      const missing = new AirSignError('No camera was found on this device.');
-      missing.transient = true;
-      throw missing;
-    }
-    if (error && error.name === 'NotReadableError') {
-      const busy = new AirSignError('The camera is busy in another app. Close it there and try again.');
-      busy.transient = true;
-      throw busy;
-    }
-    const failed = new AirSignError(`Could not open the camera (${explain(error)}).`);
-    failed.transient = Boolean(error && error.name === 'AbortError');
-    throw failed;
+// The background tracker opens the same device with the same request, so the
+// shared module owns the retry policy and the wording of what went wrong.
+// This adds the panel's own way out of each dead end.
+function cameraFailure(error) {
+  const reason = error.reason || 'unknown';
+  if (reason === 'blocked' || reason === 'insecure') {
+    const blocked = new AirSignError(
+      'Camera access is blocked for AirSign. Allow the camera in your browser settings, then try again.',
+      [
+        { label: 'Camera settings', onClick: () => chrome.tabs.create({ url: 'chrome://settings/content/camera' }) },
+        { label: 'Retry', onClick: () => start() }
+      ]
+    );
+    blocked.code = 'CAMERA_BLOCKED';
+    return blocked;
   }
-
-  try {
-    video.srcObject = stream;
-    await video.play();
-  } catch (error) {
-    stopStream();
-    const failed = new AirSignError(`The camera started but could not display a preview (${explain(error)}).`);
-    failed.transient = true;
-    throw failed;
-  }
+  const failure = new AirSignError(error.message);
+  failure.transient = Boolean(error.retry);
+  // The panel cannot show the camera prompt itself, so a missing camera and a
+  // refused prompt both open the setup tab the same way they always have.
+  failure.code = reason === 'missing' ? 'CAMERA_PROMPT' : 'CAMERA_FAILED';
+  return failure;
 }
 
 async function openCamera() {
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+  if (!camera.isCameraSupported()) {
     throw new AirSignError('This browser context has no camera API. Update your browser and reload the extension.');
   }
 
   const permission = await cameraPermissionState();
   if (permission === 'denied') {
-    const error = new AirSignError('Camera access is blocked for AirSign. Allow the camera in your browser settings, then try again.', [
-      { label: 'Camera settings', onClick: () => chrome.tabs.create({ url: 'chrome://settings/content/camera' }) },
-      { label: 'Retry', onClick: () => start() }
-    ]);
-    error.code = 'CAMERA_BLOCKED';
-    throw error;
+    throw cameraFailure({ reason: 'blocked' });
   }
 
-  // The camera can stay busy for a moment after the bubble or another stream
-  // releases it, so retry fast transient failures for a few seconds before
-  // reporting them.
-  const started = performance.now();
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  for (;;) {
-    try {
-      await acquireCameraStream();
-      break;
-    } catch (error) {
-      if (!error.transient || performance.now() - started > 8000) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    }
+  try {
+    stream = await camera.openCameraStream();
+    await camera.attachCameraStream(video, stream);
+  } catch (error) {
+    stream = null;
+    throw cameraFailure(error);
   }
 
   preview.width = 640;
@@ -1163,7 +1138,7 @@ function stopLoop() {
 
 function stopStream() {
   if (stream) {
-    for (const track of stream.getTracks()) track.stop();
+    camera.releaseStream(stream);
     stream = null;
   }
   try {
@@ -1232,6 +1207,7 @@ async function handleStartError(error) {
   starting = false;
   updateControls();
   setStatusDot('error');
+  setCameraLive(false);
 
   if (error && error.code === 'CAMERA_PROMPT') {
     setStatusDot('starting');
@@ -1438,7 +1414,8 @@ async function minimizeToBubble() {
   currentWindowId = Number.isInteger(tab.windowId) ? tab.windowId : currentWindowId;
   setStatusDot('on');
   setTracking('In camera bubble');
-  setMessage('Tracking moved to the camera bubble on the page. Drag it anywhere. Close this panel for more room; use Panel in the bubble to bring it back.', 'success');
+  const message = 'Tracking moved to the camera bubble on the page. Drag it anywhere. Close this panel for more room; use Panel in the bubble to bring it back.';
+  setMessage(calibrationPending ? `${message} Calibration starts when you move back to the panel.` : message, 'success');
   updateControls();
   renderTarget();
   window.close();
