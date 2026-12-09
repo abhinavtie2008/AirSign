@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.5.1';
+  const VERSION = '2.5.2';
   const DETECT_INTERVAL_MS = 1000 / 30;
   const PREVIEW_INTERVAL_MS = 120;
   const PREVIEW_WIDTH = 320;
@@ -11,7 +11,9 @@
   const canvas = document.getElementById('preview');
   const ctx = canvas.getContext('2d');
 
-  const modulesReady = import('./lib/gestures.mjs').then((module) => module);
+  const modulesReady = Promise.all([import('./lib/gestures.mjs'), import('./lib/camera.mjs')]).then(
+    ([gestures, camera]) => ({ ...gestures, camera })
+  );
   let modules = null;
   let settings = null;
   let engine = null;
@@ -28,6 +30,7 @@
   let resuming = null;
   let resumeToken = 0;
   let testHand = null;
+  let idle = false;
   let lastPose = 'none';
   let lastVideoTs = 0;
   let lastErrorAt = 0;
@@ -168,69 +171,17 @@
     }, 'image/jpeg', 0.62);
   }
 
-  function cameraError(message, retryable = false) {
-    const error = new Error(message);
-    error.retryable = retryable;
-    return error;
-  }
-
-  async function openCamera() {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error('This browser context has no camera API.');
-    }
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
-        audio: false
-      });
-    } catch (error) {
-      if (error && error.name === 'NotAllowedError') {
-        throw cameraError('Camera access was not granted for the background tracker.');
-      }
-      if (error && error.name === 'NotFoundError') {
-        throw cameraError('No camera was found on this device.', true);
-      }
-      if (error && error.name === 'NotReadableError') {
-        throw cameraError('The camera is busy in another app.', true);
-      }
-      if (error && error.name === 'AbortError') {
-        throw cameraError(`Could not open the camera (${explain(error)}).`, true);
-      }
-      throw cameraError(`Could not open the camera (${explain(error)}).`);
-    }
-
-    video.srcObject = stream;
-    video.muted = true;
-    try {
-      await video.play();
-    } catch (error) {
-      stopStream();
-      throw cameraError(`The camera started but could not be read (${explain(error)}).`, true);
-    }
-  }
-
-  // The device can take a moment to free up after the panel or a previous
-  // stream releases it (minimize, navigation, tab switch). Retry fast
-  // transient failures for a few seconds; a slow failure means it is gone.
+  // The panel opens the same device with the same request, so both contexts
+  // share the retry policy and the wording of what went wrong.
   async function openCameraWithRetry() {
-    const started = performance.now();
-    // Let a stream that was just stopped (panel handoff, pause) release the
-    // device before asking for it again.
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    for (;;) {
-      try {
-        await openCamera();
-        return;
-      } catch (error) {
-        if (!error.retryable || performance.now() - started > 8000) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 250));
-      }
-    }
+    stream = await modules.camera.openCameraStream();
+    await modules.camera.attachCameraStream(video, stream);
+    return stream;
   }
 
   function stopStream() {
     if (stream) {
-      for (const track of stream.getTracks()) track.stop();
+      modules.camera.releaseStream(stream);
       stream = null;
     }
     try {
@@ -364,6 +315,7 @@
 
     running = true;
     paused = false;
+    idle = false;
     lastSentHand = false;
     lastDetectAt = 0;
     lastPreviewAt = 0;
@@ -378,6 +330,8 @@
   function stopAll() {
     running = false;
     paused = false;
+    idle = false;
+    resumeToken += 1;
     stopTimer();
     stopStream();
     closeLandmarker();
@@ -392,10 +346,25 @@
     resumeToken += 1;
     if (!running) return { ok: true, paused: false };
     paused = true;
+    idle = false;
     stopTimer();
     stopStream();
     reportStatus('paused');
     return { ok: true, paused: true };
+  }
+
+  // Entering the bubble moves tracking from the side panel, which still holds
+  // the camera for a moment. A failed start leaves the document running so the
+  // bubble's visibility can retry it, and stopAll() clears it on teardown.
+  function enterIdle() {
+    if (!running) return { ok: true, paused: false };
+    resumeToken += 1;
+    paused = true;
+    idle = true;
+    stopTimer();
+    stopStream();
+    reportStatus('waiting', 'Waiting for this page to load.');
+    return { ok: true, paused: true, idle: true };
   }
 
   async function resume() {
@@ -412,6 +381,7 @@
           return { ok: true, paused: true };
         }
         paused = false;
+        idle = false;
         lastDetectAt = 0;
         lastPreviewAt = 0;
         lastSentHand = false;
@@ -430,7 +400,7 @@
     if (!message || typeof message.type !== 'string') return;
 
     if (message.type === 'AIRSIGN_OFFSCREEN_PING') {
-      sendResponse({ ok: true, version: VERSION, running, paused, pose: lastPose });
+      sendResponse({ ok: true, version: VERSION, running, paused, pose: lastPose, idle });
       return;
     }
 
@@ -456,6 +426,11 @@
       return;
     }
 
+    if (message.type === 'AIRSIGN_OFFSCREEN_IDLE') {
+      sendResponse(enterIdle());
+      return;
+    }
+
     if (message.type === 'AIRSIGN_OFFSCREEN_RESUME') {
       resume()
         .then((result) => sendResponse(result))
@@ -478,6 +453,7 @@
       return {
         running,
         paused,
+        idle,
         pose: lastPose,
         hasTestHand: Boolean(testHand),
         previewAt: lastPreviewAt

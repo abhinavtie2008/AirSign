@@ -8,7 +8,7 @@
 
 Touchless browsing for Chrome and Edge. Point, pinch, drag, and scroll with your hand.
 
-**[Add to Microsoft Edge](https://microsoftedge.microsoft.com/addons/detail/airsign-%E2%80%94-touchless-brows/efeefgmnlcddffpkhlidnopmfjbndehe)** · **[Try the live demo](https://abhinavtie2008.github.io/AirSign/)** · **[Download v2.5.1](https://github.com/abhinavtie2008/AirSign/releases/latest)**
+**[Add to Microsoft Edge](https://microsoftedge.microsoft.com/addons/detail/airsign-%E2%80%94-touchless-brows/efeefgmnlcddffpkhlidnopmfjbndehe)** · **[Try the live demo](https://abhinavtie2008.github.io/AirSign/)** · **[Download v2.5.2](https://github.com/abhinavtie2008/AirSign/releases/latest)**
 
 **Jump to:** [Install](#install) · [Gestures](#gestures) · [Camera bubble](#camera-bubble) · [Per-site pause](#per-site-pause) · [Tuning](#tuning) · [Test page](#the-test-page) · [Privacy](#privacy) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
@@ -40,7 +40,7 @@ AirSign is published as [AirSign — Touchless Browsing](https://microsoftedge.m
 
 ### Unpacked (Chrome, or Edge without the store)
 
-1. Download `AirSign-v2.5.1.zip` from [the latest release](https://github.com/abhinavtie2008/AirSign/releases/latest) and unzip it. Keep the folder together — the `vendor/` directory contains the local MediaPipe runtime.
+1. Download `AirSign-v2.5.2.zip` from [the latest release](https://github.com/abhinavtie2008/AirSign/releases/latest) and unzip it. Keep the folder together — the `vendor/` directory contains the local MediaPipe runtime.
 2. Open `chrome://extensions` in Chrome or `edge://extensions` in Edge.
 3. Turn on **Developer mode** (top-right).
 4. Click **Load unpacked** and select the folder that contains `manifest.json`.
@@ -78,6 +78,8 @@ The side panel is helpful while you set things up, but it takes up screen space 
 - Bubble mode needs a regular `http://` or `https://` page, because the bubble is injected as a content script. Navigating to another regular page keeps the session going; opening a protected browser page or closing the tab stops it.
 - Leaving the target tab pauses the camera and tracking until you come back. This is intentional: the camera does not run while you are looking at something else.
 - Navigating the controlled tab onto a paused site keeps the bubble visible with a **Paused** status. Open **Panel** there to resume.
+- Reloading the controlled tab brings the bubble back automatically once tracking is live again.
+- If the camera is still held by the side panel when you minimize, the bubble appears with a **Waiting** status and takes the camera as soon as the browser frees it, instead of dropping back to the panel.
 
 ## Per-site pause
 
@@ -231,7 +233,10 @@ Reload the page with Ctrl+R. After updating or reloading the extension, also rel
 Make sure tracking is running, the target tab is the one you are looking at, and your hand is visible in the preview. AirSign pauses when you switch to a protected browser page.
 
 **The camera bubble does not appear after minimizing**
-The bubble is a content script, so it only works on regular `http://` and `https://` pages. Your browser's protected pages, the Web Store, PDFs and `file://` pages cannot host it. If you installed or reloaded the extension while the tab was already open, reload the tab once.
+The bubble is a content script, so it only works on regular `http://` and `https://` pages. Your browser's protected pages, the Web Store, PDFs and `file://` pages cannot host it. If the bubble is missing on a regular page, reload the tab once: AirSign re-attaches it on its own, but a tab that was open before the extension was installed or updated has to load once after.
+
+**The bubble says Waiting for the camera**
+Another AirSign surface still holds the camera. It is usually the side panel finishing a minimize, and the bubble takes over within a second without you doing anything. If it stays that way, close other apps that use the camera, then reopen the panel with **Panel** in the bubble and start again.
 
 **The camera pauses when I switch tabs in bubble mode**
 This is intentional. AirSign pauses the camera and hand tracking while the target tab is hidden and resumes when you return. Click **Panel** if you would rather keep the side panel open across tabs.

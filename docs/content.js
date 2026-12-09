@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.5.1';
+  const VERSION = '2.5.2';
   if (window.__airsignBridgeVersion) {
     if (window.__airsignBridgeVersion !== VERSION) {
       console.warn(`AirSign: page bridge ${window.__airsignBridgeVersion} is stale; reload this page.`);
@@ -846,6 +846,22 @@
     lastTick = 0;
   }
 
+  // Both scripts reach a page through chrome.scripting, so a page can end up
+  // running two copies of this file. The document announces itself, reports its
+  // address and asks for the bubble once, and the copy that arrives second keeps
+  // quiet.
+  const isFirstCopy = !globalThis.__airsignDocumentReady;
+  globalThis.__airsignDocumentReady = true;
+
+  // Chrome drops injected scripts when the extension is reloaded. This is the
+  // page bridge's only way to tell the background that it is on a page again,
+  // so the bubble can follow it back onto the screen.
+  function announcePage() {
+    try {
+      chrome.runtime.sendMessage({ type: 'AIRSIGN_PAGE_READY', href: location.href }).catch(() => {});
+    } catch (_) {}
+  }
+
   if (globalThis.chrome && chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (!message || typeof message.type !== 'string') return;
@@ -864,6 +880,32 @@
         sendResponse({ ok: true, version: VERSION });
       }
     });
+  }
+
+  // Announce a freshly loaded document, from the frame that runs AirSign. The
+  // background answers by putting the bubble back on this page.
+  if (isFirstCopy && (!window.top || window.top === window)) {
+    announcePage();
+    // Single page apps change address without loading anything, so the bridge
+    // reports the address it is on rather than letting the background guess
+    // from tab events.
+    const reportHref = () => {
+      try {
+        chrome.runtime.sendMessage({ type: 'AIRSIGN_PAGE_URL', href: location.href }).catch(() => {});
+      } catch (_) {}
+    };
+    reportHref();
+    for (const method of ['pushState', 'replaceState']) {
+      const original = history[method];
+      if (typeof original !== 'function') continue;
+      history[method] = function (...args) {
+        const result = original.apply(this, args);
+        reportHref();
+        return result;
+      };
+    }
+    window.addEventListener('popstate', reportHref);
+    window.addEventListener('hashchange', reportHref);
   }
 
   window.addEventListener('pagehide', stopBridge);

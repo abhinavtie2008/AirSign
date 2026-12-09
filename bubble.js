@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.5.1';
+  const VERSION = '2.5.2';
   if (window.__airsignBubbleVersion) {
     if (window.__airsignBubbleVersion !== VERSION) {
       console.warn(`AirSign: camera bubble ${window.__airsignBubbleVersion} is stale; reload this page.`);
@@ -169,6 +169,7 @@
   let visible = false;
   let paused = false;
   let gotPreview = false;
+  let visibleRetry = 0;
   let decoding = false;
   let queuedPreview = null;
   let position = { fx: 1, fy: 1 };
@@ -236,25 +237,35 @@
     } catch (_) {}
   }
 
-  function show() {
+  // The background restarts a tracker whenever it comes back. The page keeps
+  // this bubble, and the live status that follows puts it back on screen: the
+  // "starting the camera" reset only belongs to a bubble that was not showing,
+  // and one that was already live is not made to flash.
+  function revive() {
+    if (visible && !paused) {
+      applyPosition();
+      return false;
+    }
+    visible = true;
+    paused = false;
     mount();
-    if (!visible) {
-      visible = true;
-      paused = false;
-      host.style.display = 'block';
-      gotPreview = false;
-      setPose('none');
-      setLive(false);
-      setStatus('Starting the camera…');
-      setButtonsBusy(false);
-      applyPosition();
-      // A navigation can hide the old page and pause the offscreen tracker
-      // before this page loads; the new bubble is visible, so resume it.
-      if (document.visibilityState === 'visible') {
-        send({ type: 'AIRSIGN_BUBBLE_VISIBILITY', visible: true }).catch(() => {});
-      }
-    } else {
-      applyPosition();
+    host.style.display = 'block';
+    gotPreview = false;
+    setPose('none');
+    setLive(false);
+    setStatus('Starting the camera…');
+    setButtonsBusy(false);
+    applyPosition();
+    return true;
+  }
+
+  function show() {
+    // A navigation can hide the old page and pause the offscreen tracker before
+    // this page loads, so a new bubble asks for the camera itself.
+    const fresh = !visible;
+    revive();
+    if (fresh && document.visibilityState === 'visible') {
+      send({ type: 'AIRSIGN_BUBBLE_VISIBILITY', visible: true }).catch(() => {});
     }
   }
 
@@ -318,6 +329,10 @@
       paused = true;
       setLive(false, true);
       setStatus(message || 'Paused while this tab is hidden.');
+    } else if (state === 'waiting') {
+      paused = false;
+      setLive(false);
+      setStatus(message || 'Waiting for the camera to free up.');
     } else if (state === 'live') {
       paused = false;
       setLive(true);
@@ -412,9 +427,43 @@
     if (visible) applyPosition();
   });
 
+  // Coming back to a tab says so again rather than once. A resume that raced a
+  // pause, or a tracker that was not ready yet, is picked up on the next try
+  // instead of leaving the bubble paused with the camera off.
   document.addEventListener('visibilitychange', () => {
     if (!visible) return;
-    send({ type: 'AIRSIGN_BUBBLE_VISIBILITY', visible: document.visibilityState === 'visible' }).catch(() => {});
+    clearTimeout(visibleRetry);
+    const report = () => {
+      if (!visible) return;
+      send({ type: 'AIRSIGN_BUBBLE_VISIBILITY', visible: document.visibilityState === 'visible' }).catch(() => {});
+    };
+    report();
+    if (document.visibilityState !== 'visible') return;
+    // Pausing happens in the background, so the pause that was applied here may
+    // not be on screen yet and pausing can never be the answer to "are you
+    // back?". A resume still waiting at the end of these tries left the tracker
+    // paused, which the page can see and the background can act on.
+    const tries = [1200, 3000, 6000];
+    const retry = (index) => {
+      clearTimeout(visibleRetry);
+      visibleRetry = setTimeout(() => {
+        if (!visible || document.visibilityState !== 'visible') return;
+        if (!paused) return;
+        report();
+        if (index + 1 < tries.length) retry(index + 1);
+      }, tries[index]);
+    };
+    retry(0);
+  });
+
+  // A reload wipes the DOM this bubble lives in. The page that replaces it
+  // announces itself, and the background reaches it again through
+  // AIRSIGN_BUBBLE_SHOW once this script is on it, so tracking survives.
+  window.addEventListener('pagehide', (event) => {
+    if (event.persisted || !visible) return;
+    try {
+      chrome.runtime.sendMessage({ type: 'AIRSIGN_BUBBLE_PAGELOADING' }).catch(() => {});
+    } catch (_) {}
   });
 
   if (globalThis.chrome && chrome.runtime && chrome.runtime.onMessage) {
@@ -423,6 +472,15 @@
 
       if (message.type === 'AIRSIGN_BUBBLE_SHOW') {
         show();
+        sendResponse({ ok: true, version: VERSION });
+        return;
+      }
+      if (message.type === 'AIRSIGN_BUBBLE_REVIVE') {
+        sendResponse({ ok: true, version: VERSION, revived: revive() });
+        return;
+      }
+      if (message.type === 'AIRSIGN_BUBBLE_RESTORE') {
+        recoverFromStore();
         sendResponse({ ok: true, version: VERSION });
         return;
       }
@@ -451,6 +509,20 @@
     });
   }
 
+  // Chrome forgets scripts injected through chrome.scripting once the extension
+  // is reloaded, and the page's world keeps running the old document. The store
+  // copy of this file is the one that outlives a reload, so a page that notices
+  // it has gone quiet brings the bubble back from there.
+  function recoverFromStore() {
+    try {
+      if (document.getElementById('__airsign_bubble_host')) return;
+      const script = document.createElement('script');
+      script.src = chrome.runtime.getURL('bubble.js');
+      script.onload = () => script.remove();
+      (document.head || document.documentElement).appendChild(script);
+    } catch (_) {}
+  }
+
   (async function init() {
     try {
       const stored = await chrome.storage.local.get(POS_KEY);
@@ -460,15 +532,23 @@
       }
     } catch (_) {}
 
+    let reply = null;
     try {
-      const reply = await send({ type: 'AIRSIGN_BUBBLE_HELLO' });
+      reply = await send({ type: 'AIRSIGN_BUBBLE_HELLO' });
       if (reply && reply.show) {
         show();
         // A navigation can deliver the paused status before this bubble is
         // visible; the handshake carries it so the race cannot strand us LIVE.
         if (reply.paused) applyTrackerStatus('paused', reply.message);
+        return;
       }
-    } catch (_) {}
+    } catch (_) {
+      // The extension itself is gone; there is nothing to recover from.
+      return;
+    }
+    // The page bridge is here and tracking is on, but no bubble arrived: this
+    // document is running after a reload of the extension.
+    if (reply && reply.tracking) recoverFromStore();
   })();
 
   window.__airsignBubble = {
